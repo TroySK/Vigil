@@ -12,7 +12,7 @@ use crate::reads::{
 };
 use vigil_core::config::{Monitor, Probe, Site};
 use vigil_core::rollup::{latency_chart, percentile_pair};
-use vigil_core::state::Gap;
+use vigil_core::state::{has_open_gap, Gap};
 use worker::{Response, Result};
 
 /// Latency chart points per sparkline on the index page: each monitor's
@@ -273,15 +273,20 @@ fn one_row(
     lat: &[SampleOut],
     favicon: Option<&str>,
 ) -> String {
-    // Status from gaps (open gap = down), not the hourly sample: split
-    // cadence probes uptime every 5m but samples hourly, so the sample's
-    // `up` flag can lag reality by ~1h. Latency text still rides the
-    // latest sample (hourly-stale by design).
-    let open = gaps.iter().any(|g| g.to.is_none());
-    let is_up = !open && current.map_or(true, |r| r.up == 1);
+    // Status from gaps alone (open gap = down), not the hourly sample:
+    // split cadence probes uptime every 5m but samples hourly, so the
+    // sample's `up` flag lags reality in both directions — still up for
+    // ~1h after a failure (caught by the open gap) and still down for
+    // ~1h after a recovery closed the gap (the stale failed sample must
+    // not resurrect the outage). Latency text still rides the latest
+    // successful sample (hourly-stale by design).
+    let is_up = !has_open_gap(gaps);
     let word = if is_up { "UP" } else { "DOWN" };
+    // Recovery stamp for a monitor whose latest sample predates the
+    // recovery probe that closed its gap (sample down, no open gap).
+    let recovered_at = gaps.iter().filter_map(|g| g.to).max();
     let detail = match current {
-        Some(sample) if is_up => {
+        Some(sample) if is_up && sample.up == 1 => {
             format!(
                 "{}ms &middot; {} &middot; {}",
                 sample.ms,
@@ -289,6 +294,15 @@ fn one_row(
                 esc(&sample.place)
             )
         }
+        Some(_) if is_up => recovered_at.map_or_else(
+            || "Recovered".to_owned(),
+            |t| {
+                format!(
+                    "Recovered &middot; {}",
+                    time_html(t, "rel", &vigil_core::time_label(t))
+                )
+            },
+        ),
         Some(_) => "Check failing".to_owned(),
         None => "No data yet".to_owned(),
     };
@@ -710,7 +724,11 @@ mod tests {
             RANGE_24H,
             10_000,
             Some(&tried(9_900, 0, 0)),
-            &[],
+            &[Gap {
+                at: 9_800,
+                to: None,
+                why: "refused".into(),
+            }],
             None,
             &[],
             None,
@@ -792,6 +810,35 @@ mod tests {
         assert!(up.contains("data-has=\"1\""));
         assert!(up.contains("<i>UP</i>"));
         assert!(up.contains("54ms"));
+
+        // Regression (fleet-wide false DOWN after recovery): the latest
+        // hourly sample failed during an outage, then a probe recovered
+        // and closed the gap — but the next sample is not due for ~1h.
+        // The closed gap supersedes the stale failed sample: the row
+        // reads UP (matching the tick's counts), shows the recovery,
+        // and never presents the failure duration as latency.
+        let recovered = one_row(
+            &m,
+            RANGE_24H,
+            10_000,
+            Some(&tried(9_900, 418, 0)),
+            &[Gap {
+                at: 9_500,
+                to: Some(9_950),
+                why: "refused".into(),
+            }],
+            None,
+            &[],
+            None,
+        );
+        assert!(recovered.contains("data-up=\"1\""), "{recovered}");
+        assert!(recovered.contains("<i>UP</i>"));
+        assert!(recovered.contains("Recovered"));
+        assert!(!recovered.contains("Check failing"));
+        assert!(
+            !recovered.contains("418ms"),
+            "failure duration is not latency"
+        );
     }
 
     #[test]

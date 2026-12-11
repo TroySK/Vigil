@@ -1,4 +1,4 @@
-use vigil_core::state::Track;
+use vigil_core::state::{has_open_gap, Gap, Track};
 
 #[test]
 fn open_close() {
@@ -12,6 +12,18 @@ fn open_close() {
     assert!(t.shut());
     assert_eq!(t.gaps.len(), 1);
     assert_eq!(t.gaps[0].to, Some(200));
+}
+
+#[test]
+fn open_gap_detection() {
+    let gap = |at: i64, to: Option<i64>| Gap {
+        at,
+        to,
+        why: "x".into(),
+    };
+    assert!(!has_open_gap::<Gap>(&[]));
+    assert!(!has_open_gap(&[gap(100, Some(200))]));
+    assert!(has_open_gap(&[gap(100, Some(200)), gap(300, None)]));
 }
 
 #[test]

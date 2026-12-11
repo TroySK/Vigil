@@ -127,12 +127,10 @@ pub async fn tick(env: Env) -> Result<()> {
         probed.append(&mut wave);
     }
     // One more batched read covers gap maintenance for every due monitor
-    // (was: one round trip per monitor).
-    let due_ids: Vec<&str> = due_monitors
-        .iter()
-        .map(|monitor| monitor.id.as_str())
-        .collect();
-    let gaps = open_gaps(&db, &due_ids).await?;
+    // (was: one round trip per monitor). It spans the whole fleet, not
+    // just due monitors: the published counts below need each skipped
+    // monitor's last-known state (its open gap, unchanged this tick).
+    let gaps = open_gaps(&db, &ids).await?;
     // One batched backfill for monitors with samples but no `first:`
     // stamp (pre-existing fleets, first probes): steady-state ticks have
     // no missing stamps and skip this query entirely. Covers all monitors,
@@ -146,8 +144,8 @@ pub async fn tick(env: Env) -> Result<()> {
         .collect();
     let first_seen = first_by_monitor(&db, &missing_first).await?;
     let grace = i64::try_from(site.notify.grace_min.max(1)).unwrap_or(1);
-    let mut up = 0_u32;
-    let mut down = 0_u32;
+    // This tick's verdicts by monitor id, for the fleet counts below.
+    let mut verdicts: BTreeMap<&str, bool> = BTreeMap::new();
     // Webhooks fire only after the write batch lands, so a failed tick
     // never pages without persisting its alert marker (and never pages
     // twice for one transition).
@@ -155,11 +153,7 @@ pub async fn tick(env: Env) -> Result<()> {
     let muted = muted_set(&site.notify.mute);
     for (monitor, seen) in &probed {
         let verdict = judge(monitor, seen);
-        if verdict.up {
-            up += 1;
-        } else {
-            down += 1;
-        }
+        verdicts.insert(monitor.id.as_str(), verdict.up);
         let want_sample = sample_due(
             kv.get(&format!("sample:{}", monitor.id))
                 .and_then(|s| s.parse().ok()),
@@ -217,11 +211,16 @@ pub async fn tick(env: Env) -> Result<()> {
             writes.push(db.put_stmt(&first_key, &now.to_string())?);
         }
     }
-    // A skip-only tick probed nothing, so its 0/0 would overwrite the last
-    // real counts with a lie: skipped monitors keep their state, making the
-    // previous counts still accurate. Only publish when something probed.
-    if up + down > 0 {
-        writes.push(db.put_stmt("counts", &format!("{up}/{down}"))?);
+    // Publish fleet-wide counts every tick: probed monitors report this
+    // tick's verdict, skipped monitors (cadence) keep their last-known
+    // state from the open-gap read above. Counting only this tick's due
+    // subset would present a partial fleet as the whole fleet whenever
+    // cadences differ, and a skip-only tick must not publish 0/0 over
+    // the last real counts — `fleet_counts` handles both (empty fleet
+    // publishes a truthful 0/0).
+    let (up, down) = fleet_counts(&ids, &verdicts, &gaps);
+    writes.push(db.put_stmt("counts", &format!("{up}/{down}"))?);
+    if !probed.is_empty() {
         // Skip-only ticks probe nothing: without this marker the pages
         // would reload every tick on the tick clock even though no
         // displayed data changed (see the refresh poller).
@@ -379,6 +378,36 @@ async fn open_gaps(db: &Db, ids: &[&str]) -> Result<BTreeMap<String, Gap>> {
         }
     }
     Ok(out)
+}
+
+/// Fleet-wide up/down counts for the `counts` kv entry.
+///
+/// Monitors probed this tick count by their fresh verdict; skipped
+/// monitors (cadence not due) count by their last-known state — an
+/// open gap from before this tick, unchanged since they were not
+/// probed. A monitor probed up this tick overrides its pre-tick open
+/// gap (that gap is being closed in this tick's batch). Never-probed
+/// monitors have no open gap and count up, matching the status page,
+/// which renders them UP with "No data yet".
+fn fleet_counts(
+    ids: &[&str],
+    verdicts: &BTreeMap<&str, bool>,
+    open_gaps: &BTreeMap<String, Gap>,
+) -> (u32, u32) {
+    let mut up = 0_u32;
+    let mut down = 0_u32;
+    for id in ids {
+        let is_up = verdicts
+            .get(id)
+            .copied()
+            .unwrap_or_else(|| !open_gaps.contains_key(*id));
+        if is_up {
+            up += 1;
+        } else {
+            down += 1;
+        }
+    }
+    (up, down)
 }
 
 /// Whether a latency `samples` row is due: never sampled, or at least
@@ -871,9 +900,9 @@ fn prune_region_daily_sql() -> &'static str {
 mod tests {
     use super::{
         alert_for, cap_len, close_gap_sql, daily_upsert_sql, day_start, first_stamp_is_stale,
-        first_value, form_encode, gap_why_update, hook_budget, hook_host, is_due, muted_set,
-        open_gaps_sql, plan_alert, plan_deliveries, plan_due, probe_wave, prune_daily_sql,
-        prune_due, prune_gaps_sql, prune_region_daily_sql, prune_samples_sql,
+        first_value, fleet_counts, form_encode, gap_why_update, hook_budget, hook_host, is_due,
+        muted_set, open_gaps_sql, plan_alert, plan_deliveries, plan_due, probe_wave,
+        prune_daily_sql, prune_due, prune_gaps_sql, prune_region_daily_sql, prune_samples_sql,
         region_daily_upsert_sql, region_upsert_sql, sample_due, schema_current, stagger_offset,
         state_keys, wave_bounds, why_gap_sql, writes_latency_rollups, Due, MAX_HOOK_DELIVERIES,
         SUBREQUEST_CEILING, SUBREQUEST_OVERHEAD,
@@ -1009,6 +1038,40 @@ mod tests {
         assert_eq!(wave_bounds(25, 10), vec![(0, 10), (10, 20), (20, 25)]);
         assert_eq!(wave_bounds(0, 10), vec![]);
         assert_eq!(wave_bounds(3, 10), vec![(0, 3)]);
+    }
+
+    #[test]
+    fn fleet_counts_cover_skipped_and_probed_monitors() {
+        // Published counts must describe the whole fleet every tick:
+        // probed monitors by this tick's verdict (a recovery overrides
+        // the pre-tick open gap being closed), skipped monitors by
+        // their last-known open-gap state. Counting only the due
+        // subset presented partial fleets as totals (hero vs rows).
+        let gap = |id: &str| {
+            (
+                id.to_owned(),
+                Gap {
+                    at: 100,
+                    to: None,
+                    why: "x".into(),
+                },
+            )
+        };
+        let open: BTreeMap<String, Gap> = [gap("b"), gap("c")].into_iter().collect();
+        let verdicts: BTreeMap<&str, bool> = [("a", true), ("c", true)].into_iter().collect();
+        // a: probed up. b: skipped, open gap = down. c: probed up this
+        // tick (recovery), overriding its pre-tick open gap.
+        assert_eq!(fleet_counts(&["a", "b", "c"], &verdicts, &open), (2, 1));
+        // Skip-only tick: no verdicts, counts still cover the fleet from
+        // last-known gap state instead of collapsing to 0/0.
+        assert_eq!(
+            fleet_counts(&["a", "b", "c"], &BTreeMap::new(), &open),
+            (1, 2)
+        );
+        assert_eq!(
+            fleet_counts(&[], &BTreeMap::new(), &BTreeMap::new()),
+            (0, 0)
+        );
     }
 
     #[test]

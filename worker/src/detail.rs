@@ -16,6 +16,7 @@ use crate::range::{bars_for, Range};
 use crate::reads::{recent_gaps, region_latest, series_ranged, SampleOut};
 use vigil_core::config::Site;
 use vigil_core::rollup::{latency_chart, percentile_pair, sparkline_points};
+use vigil_core::state::has_open_gap;
 use worker::{Response, Result};
 
 /// Whether a downtime window touches `[cutoff, now]`: ongoing gaps always
@@ -97,10 +98,10 @@ pub async fn render(
         None
     };
     let current = regions.first();
-    // Status from gaps (open gap = down), not the hourly sample — see
-    // `one_row` in page.rs for why split cadence needs this.
-    let open = gaps.iter().any(|g| g.to.is_none());
-    let is_up = !open && current.map_or(true, |r| r.up == 1);
+    // Status from gaps alone (open gap = down), not the hourly sample —
+    // see `one_row` in page.rs for why split cadence needs this in both
+    // directions (a failed sample outlives its recovery by ~1h).
+    let is_up = !has_open_gap(&gaps);
     // The 24-hour view renders 24 hourly cells; day ranges render one
     // cell per day (see range::bars_for). Both share the DayBar shape,
     // so one loop paints them.
@@ -354,14 +355,23 @@ fn status_line(is_up: bool, current: Option<&SampleOut>) -> String {
         <span class=tnum data-ms=\"{ms}\" data-place=\"{place}\" data-has=\"{has_data}\">{label}</span></p>",
         flag = if is_up { "1" } else { "0" },
         word = if is_up { "UP" } else { "DOWN" },
-        label = last_probe_label(current),
+        label = last_probe_label(is_up, current),
     )
 }
 
-fn last_probe_label(current: Option<&SampleOut>) -> String {
+fn last_probe_label(is_up: bool, current: Option<&SampleOut>) -> String {
     current.map_or_else(
         || "No probes yet".to_owned(),
-        |sample| format!("{}ms last probe &middot; {}", sample.ms, esc(&sample.place)),
+        |sample| {
+            // An up monitor whose latest sample failed has recovered
+            // since that sample (see `one_row`): its duration is
+            // time-to-failure, not a latency reading to headline.
+            if is_up && sample.up == 0 {
+                "Recovered".to_owned()
+            } else {
+                format!("{}ms last probe &middot; {}", sample.ms, esc(&sample.place))
+            }
+        },
     )
 }
 
@@ -435,10 +445,17 @@ mod tests {
     #[test]
     fn label_carries_latency_and_origin() {
         assert_eq!(
-            last_probe_label(Some(&sample(1))),
+            last_probe_label(true, Some(&sample(1))),
             "418ms last probe &middot; BOM"
         );
-        assert_eq!(last_probe_label(None), "No probes yet");
+        // Recovered since the failed sample: headline the recovery, not
+        // the failure duration.
+        assert_eq!(last_probe_label(true, Some(&sample(0))), "Recovered");
+        assert_eq!(
+            last_probe_label(false, Some(&sample(0))),
+            "418ms last probe &middot; BOM"
+        );
+        assert_eq!(last_probe_label(true, None), "No probes yet");
     }
 
     #[test]

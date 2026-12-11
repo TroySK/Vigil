@@ -270,8 +270,14 @@ if you want required reviewers before a deploy):
 - Each tick maintains open/closed `gaps` rows per probed monitor and writes
   one `samples` row only when the hourly sample gate fires, then prunes
   rows older than 90 days. Skipped monitors (cadence) record nothing; the
-  published up/down counts only refresh on ticks that probed at least one
-  monitor.
+  published up/down counts always cover the whole fleet — probed monitors
+  by this tick's verdict, skipped monitors by their last-known (open-gap)
+  state — while the page-reload clock (`data_at`) only advances on ticks
+  that probed at least one monitor. Current UP/DOWN status everywhere
+  (rows, detail, `/api/health`, badges) comes from open gaps alone, never
+  from the hourly sample: a failed sample stays the latest sample for up
+  to a sample interval after its recovery probe closed the gap, and must
+  not keep reporting DOWN in the meantime.
 - Recovery always notifies; down-transitions notify only after
   `grace_min` consecutive failing ticks.
 - Probes and webhook deliveries share Cloudflare's per-invocation

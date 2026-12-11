@@ -53,17 +53,6 @@ pub async fn recent_gaps(db: &Db, id: &str, limit: i64) -> Result<Vec<GapOut>> {
         .results()
 }
 
-/// Latest sample for a monitor, if any.
-pub async fn latest(db: &Db, id: &str) -> Result<Option<SampleOut>> {
-    let rows: Vec<SampleOut> = db
-        .q("SELECT at, ms, up, place FROM samples WHERE id = ?1 ORDER BY at DESC LIMIT 1")
-        .bind(&[id.into()])?
-        .all()
-        .await?
-        .results()?;
-    Ok(rows.into_iter().next())
-}
-
 /// Exact query behind [`series`], exposed so tests execute the shipped
 /// text against bundled SQLite. `?1` monitor id, `?2` row limit.
 fn series_sql() -> &'static str {

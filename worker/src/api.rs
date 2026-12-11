@@ -2,10 +2,11 @@
 
 use crate::db::Db;
 use crate::reads::{
-    clock, latest, latest_by_monitor, recent_gaps, series, uptime_by_monitor, SampleOut, Uptime,
+    clock, latest_by_monitor, recent_gaps, series, uptime_by_monitor, SampleOut, Uptime,
 };
 use vigil_core::config::{Monitor, Site};
 use vigil_core::rollup::percentile_triple;
+use vigil_core::state::has_open_gap;
 use worker::{Response, ResponseBody, Result};
 
 /// Seconds in one day / week / month windows for `/api/health` uptime.
@@ -29,8 +30,7 @@ pub async fn health(db: &Db, site: &Site) -> Result<Response> {
     // (was: three sequential round trips). The refresh poller reloads on
     // the probe clock, not the tick clock, so skip-only ticks cost a
     // cheap poll instead of a full page render.
-    let (at, counts, probed) = clock(db).await?;
-    let (up, down) = parse_counts(&counts.unwrap_or_else(default_counts));
+    let (at, _counts, probed) = clock(db).await?;
     // Two batched readers cover every monitor (each chunks internally; was:
     // two per monitor).
     let ids: Vec<&str> = site
@@ -47,13 +47,22 @@ pub async fn health(db: &Db, site: &Site) -> Result<Response> {
         latest_by_monitor(db, &ids),
         uptime_by_monitor(db, &ids, base, [DAY_SECS, WEEK_SECS, MONTH_SECS]),
     )?;
+    // Top-level counts derive from the per-monitor statuses just built,
+    // so `up`/`down` can never disagree with `monitors` (the tick's
+    // published `counts` kv lags config changes by a tick and is only
+    // the homepage/badge fast path).
     let mut items = serde_json::Map::new();
+    let mut up = 0_u32;
     for monitor in &site.monitors {
-        items.insert(
-            monitor.id.clone(),
-            monitor_status(latest.get(&monitor.id), uptimes.get(&monitor.id), base),
-        );
+        let status = monitor_status(latest.get(&monitor.id), uptimes.get(&monitor.id), base);
+        if status["up"].as_bool().unwrap_or(false) {
+            up += 1;
+        }
+        items.insert(monitor.id.clone(), status);
     }
+    let down = u32::try_from(site.monitors.len())
+        .unwrap_or(u32::MAX)
+        .saturating_sub(up);
     Response::from_json(&serde_json::json!({
         "title": site.title, "up": up, "down": down, "at": at, "dataAt": probed, "monitors": items,
     }))
@@ -63,22 +72,21 @@ pub async fn health(db: &Db, site: &Site) -> Result<Response> {
 /// Pure shaping over already-fetched rows, so the snapshot assembly is
 /// unit-testable without D1.
 ///
-/// Status comes from the SQL gap summary (an open gap = down), NOT from the
-/// latest `samples` row: split cadence writes samples hourly but gaps every
-/// 5 minutes, so the sample's `up` flag can lag reality by ~1h. Latency
-/// (`ms`/`at`) still comes from the latest sample — hourly-stale by
-/// design. Missing samples read as up with zeroed readings, matching the
-/// old per-monitor path.
+/// Status comes from the SQL gap summary alone (an open gap = down), NOT
+/// from the latest `samples` row: split cadence writes samples hourly
+/// but gaps every 5 minutes, so the sample's `up` flag lags reality by
+/// ~1h in both directions — still up after a failure, still down after
+/// the recovery probe closed the gap. Latency (`ms`/`at`) still comes
+/// from the latest sample — hourly-stale by design. Missing samples
+/// read as up with zeroed readings, matching the old per-monitor path.
 fn monitor_status(
     current: Option<&SampleOut>,
     uptime: Option<&Uptime>,
     base: i64,
 ) -> serde_json::Value {
-    // Open gap = down right now, even when the last hourly sample says up.
     let (is_up, day, week, month) = uptime.map_or((true, 100.0, 100.0, 100.0), |u| {
         (!u.open, u.day, u.week, u.month)
     });
-    let is_up = is_up && current.map_or(true, |r| r.up == 1);
     serde_json::json!({
         "up": is_up,
         "ms": current.map_or(0, |r| r.ms),
@@ -108,16 +116,11 @@ pub async fn badge(db: &Db, site: &Site, url: &url::Url) -> Result<Response> {
                 // the normal cache policy retire it.
                 return badge_svg(id, "unknown", UNKNOWN_BADGE_COLOR);
             };
-            // Status from gaps (open gap = down), not the hourly sample: split
-            // cadence probes uptime every 5m but samples hourly. One extra
-            // capped read only on badge hits, not on every page load.
-            let (current, gaps) =
-                futures_util::try_join!(latest(db, &monitor.id), recent_gaps(db, &monitor.id, 5),)?;
-            let open = gaps.iter().any(|g| g.to.is_none());
-            (
-                monitor.name.clone(),
-                !open && current.as_ref().map_or(true, |r| r.up == 1),
-            )
+            // Status from gaps alone (open gap = down), not the hourly
+            // sample — see `monitor_status`. One capped read only on
+            // badge hits, not on every page load.
+            let gaps = recent_gaps(db, &monitor.id, 5).await?;
+            (monitor.name.clone(), !has_open_gap(&gaps))
         }
     };
     let (word, color) = vigil_core::views::badge(is_up);
@@ -325,7 +328,12 @@ mod tests {
     }
 
     #[test]
-    fn status_marks_down_monitor() {
+    fn status_recovers_after_failed_sample_when_gap_closed() {
+        // Regression: the failed hourly sample below was written during
+        // an outage; a later probe recovered and closed the gap
+        // (`open: false`), but no new sample lands for ~1h. Status must
+        // follow the gap, not resurrect the outage from the stale
+        // sample (this read DOWN for 32 monitors at once in prod).
         let v = monitor_status(
             Some(&tried(1_500, 0, 0)),
             Some(&Uptime {
@@ -336,7 +344,7 @@ mod tests {
             }),
             2_000,
         );
-        assert_eq!(v["up"].as_bool(), Some(false));
+        assert_eq!(v["up"].as_bool(), Some(true));
         assert!(v["uptime"]["day"].as_f64().unwrap() < 100.0);
     }
 

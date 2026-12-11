@@ -37,6 +37,20 @@ impl GapSpan for Gap {
     }
 }
 
+/// Whether any gap is still open: the monitor's last probe failed.
+///
+/// This is the current-status signal every surface shares: the tick
+/// opens/closes gaps on *every* probe (5-minute cadence), so an open gap
+/// appears within one tick of a failure and its closure within one tick
+/// of a recovery. Hourly latency samples must not override it — a failed
+/// sample written during an outage stays the latest sample for up to a
+/// sample interval after the recovery probe closed the gap, and AND-ing
+/// it into status would keep reporting DOWN until the next sample lands.
+#[must_use]
+pub fn has_open_gap<T: GapSpan>(gaps: &[T]) -> bool {
+    gaps.iter().any(|g| g.to().is_none())
+}
+
 /// In-memory view of a monitor's gaps with open/close/trim helpers.
 #[derive(Debug, Clone, Default)]
 pub struct Track {
