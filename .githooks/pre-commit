@@ -1,0 +1,98 @@
+#!/bin/bash
+#
+# Pre-commit hook for Vigil (Rust workspace: vigil-core, vigil-config,
+# vigil-worker for Cloudflare Workers). Runs on the host with cargo —
+# the same commands CI runs (.github/workflows/deploy.yml); the
+# compose.yaml test service (pinned rust image) is the alternative
+# containerized path to the same suite.
+#
+# Adaptation notes (vs. the standard Rails hook):
+#   - Lint: cargo fmt --check + clippy with -D warnings (workspace
+#     lints already set clippy pedantic to warn; -D makes it block).
+#   - No Brakeman-style static scanner exists for Rust beyond clippy;
+#     `cargo audit` below is the CVE gate.
+#   - Unit stage also runs the CI wasm32 build check for the worker.
+#   - No browser E2E suite: the worker is exercised via cargo tests
+#     (core logic) and the wasm build check.
+#
+# Tool requirements (installed by scripts/setup-hooks.sh if missing):
+#   - cargo-audit, cargo-outdated (cargo install ...)
+#   - rustup target wasm32-unknown-unknown
+#
+# Stages are ordered fail-fast first, expensive last. Every stage runs:
+# failures are counted in $failed and reported at the end, and the hook
+# exits 1 if any blocking stage failed. (Deliberately no `set -e`, so one
+# failure cannot hide later stages.)
+#
+# Bypass in an emergency with: git commit --no-verify
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
+
+echo "Running pre-commit checks..."
+
+run_check() {
+    local name="$1"
+    local cmd="$2"
+    echo "▶ $name"
+    if eval "$cmd"; then
+        echo "  ✅ $name passed"
+        return 0
+    else
+        echo "  ❌ $name FAILED"
+        return 1
+    fi
+}
+
+cd "$PROJECT_ROOT" || exit 1
+
+# git commit exports GIT_INDEX_FILE (and GIT_DIR/GIT_WORK_TREE) to hooks.
+# cargo audit below runs git operations in ~/.cargo/advisory-db; inheriting
+# GIT_INDEX_FILE made its fetch/reset write the advisory-db index into
+# this repo's index (1660 foreign entries), and the commit then failed
+# building trees. This hook runs no git commands and has cd'd to the
+# root, so drop the variables.
+unset GIT_INDEX_FILE GIT_DIR GIT_WORK_TREE
+
+start_seconds=$SECONDS
+failed=0
+
+echo ""
+echo "=== Rust Lint (fmt + clippy) ==="
+run_check "Lint" "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings" || ((failed++))
+
+echo ""
+echo "=== Security Scan ==="
+echo "  ⏭️  Skipped (no dedicated Rust static scanner; clippy pedantic above is the static gate)"
+
+echo ""
+echo "=== Security Audit (cargo audit) ==="
+# Known-CVE gate, blocking: a new advisory fails the commit until the
+# affected crates are bumped (`cargo update -p <crate>`). Unmaintained-
+# crate warnings do not fail the audit.
+run_check "Security Audit" "cargo audit" || ((failed++))
+
+echo ""
+echo "=== Outdated Dependencies (report) ==="
+# Report-only: cargo-outdated exits 0 when updates are available, so
+# pending bumps stay visible without blocking commits. Only a broken
+# tool invocation fails this stage.
+run_check "Outdated" "cargo outdated" || ((failed++))
+
+echo ""
+echo "=== Unit Tests + Wasm Build Check ==="
+run_check "Unit Tests" "cargo test --workspace && cargo check -p vigil-worker --target wasm32-unknown-unknown" || ((failed++))
+
+echo ""
+echo "=== E2E (browser) ==="
+echo "  ⏭️  Skipped (no browser E2E suite; worker covered by cargo tests + wasm build check above)"
+
+echo ""
+if [ $failed -gt 0 ]; then
+    echo "❌ Pre-commit failed with $failed error(s)"
+    echo "💡 Bypass with git commit --no-verify (not recommended)"
+    exit 1
+fi
+
+echo "✅ All pre-commit checks passed! ($((SECONDS - start_seconds))s elapsed, bypass with git commit --no-verify)"
+exit 0
