@@ -11,7 +11,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use vigil_core::checks::{Seen, What};
 use vigil_core::config::{Monitor, Probe};
-use worker::{console_log, Date, Delay, Error, Fetch, Headers, Method, Request, RequestInit, Socket};
+use worker::{
+    console_log, Date, Delay, Error, Fetch, Headers, Method, Request, RequestInit, Socket,
+};
 
 /// Maximum body bytes kept for keyword matching (bounds memory + D1 rows).
 pub const MAX_BODY_SAMPLE: usize = 8_192;
@@ -92,10 +94,14 @@ async fn fetch_colo() -> Option<String> {
         .ok()?;
     let status = resp.status_code();
     // Bound even the tiny trace body: same OOM rationale as probe bodies.
-    let mut stream = Box::pin(resp.stream().map_err(|e| {
-        console_log!("colo trace body unreadable (status {status}): {e}");
-        e.to_string()
-    }).ok()?);
+    let mut stream = Box::pin(
+        resp.stream()
+            .map_err(|e| {
+                console_log!("colo trace body unreadable (status {status}): {e}");
+                e.to_string()
+            })
+            .ok()?,
+    );
     let (bytes, _) = read_capped(&mut stream, 16 * 1_024)
         .await
         .map_err(|e| console_log!("colo trace body unreadable (status {status}): {e}"))
@@ -114,103 +120,6 @@ fn parse_colo(body: &str) -> Option<String> {
             .map(|colo| colo.trim().to_uppercase())
             .filter(|colo| !colo.is_empty())
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{colo_failure_note, memo_colo, parse_colo, read_capped, Error};
-    use futures_util::FutureExt as _;
-    use std::sync::OnceLock;
-
-    #[test]
-    fn capped_read_keeps_short_bodies_whole() {
-        let items = vec![Ok::<_, Error>(b"hel".to_vec()), Ok(b"lo".to_vec())];
-        let mut stream = Box::pin(futures_util::stream::iter(items));
-        let (bytes, cut) = read_capped(&mut stream, 64)
-            .now_or_never()
-            .expect("ready stream resolves")
-            .expect("ok");
-        assert_eq!(bytes, b"hello");
-        assert!(!cut);
-    }
-
-    #[test]
-    fn capped_read_stops_at_the_cap() {
-        let items = vec![Ok::<_, Error>(vec![b'a'; 10]), Ok(vec![b'b'; 10])];
-        let mut stream = Box::pin(futures_util::stream::iter(items));
-        let (bytes, cut) = read_capped(&mut stream, 12)
-            .now_or_never()
-            .expect("ready stream resolves")
-            .expect("ok");
-        let mut want = vec![b'a'; 10];
-        want.extend_from_slice(&[b'b'; 2]);
-        assert_eq!(bytes, want);
-        assert!(cut);
-    }
-
-    #[test]
-    fn capped_read_reports_stream_errors() {
-        let items = vec![
-            Ok::<_, Error>(b"ab".to_vec()),
-            Err(Error::from("boom".to_owned())),
-        ];
-        let mut stream = Box::pin(futures_util::stream::iter(items));
-        let error = read_capped(&mut stream, 64)
-            .now_or_never()
-            .expect("ready stream resolves")
-            .expect_err("must fail");
-        assert!(error.contains("boom"));
-    }
-
-    #[test]
-    fn colo_failures_explain_themselves() {
-        // Every `None` from the trace lookup becomes a "CRON" sample, so
-        // each failure mode needs a distinct log line (`wrangler tail` is
-        // the only way to see why an isolate can't resolve its colo).
-        assert_eq!(colo_failure_note(None), "colo trace request failed");
-        assert_eq!(
-            colo_failure_note(Some(200)),
-            "colo trace had no colo= line"
-        );
-        assert_eq!(
-            colo_failure_note(Some(403)),
-            "colo trace returned an error status"
-        );
-    }
-
-    #[test]
-    fn parses_colo_line() {
-        let body = "fl=1\nh=www.cloudflare.com\ncolo=BOM\nloc=IN\n";
-        assert_eq!(parse_colo(body).as_deref(), Some("BOM"));
-        assert_eq!(parse_colo("no colo here\n"), None);
-        assert_eq!(parse_colo("colo=\n"), None);
-    }
-
-    #[test]
-    fn colo_memo_keeps_first_success() {
-        let cache = OnceLock::new();
-        assert_eq!(
-            memo_colo(&cache, Some("BOM".to_owned())),
-            Some("BOM".to_owned())
-        );
-        // The cached isolate colo wins over later lookups.
-        assert_eq!(
-            memo_colo(&cache, Some("SIN".to_owned())),
-            Some("BOM".to_owned())
-        );
-        assert_eq!(memo_colo(&cache, None), Some("BOM".to_owned()));
-    }
-
-    #[test]
-    fn colo_memo_retries_after_failure() {
-        let cache = OnceLock::new();
-        assert_eq!(memo_colo(&cache, None), None);
-        assert!(cache.get().is_none());
-        assert_eq!(
-            memo_colo(&cache, Some("BOM".to_owned())),
-            Some("BOM".to_owned())
-        );
-    }
 }
 
 /// Run one monitor's probe; always returns a [`Seen`], never throws.
@@ -332,7 +241,10 @@ async fn probe_http(
     // fetch incl. body read): no inner send timeout here, so one
     // `timeout_ms` budget covers headers + body instead of two stacked
     // budgets.
-    let mut resp = Fetch::Request(req).send().await.map_err(|e| e.to_string())?;
+    let mut resp = Fetch::Request(req)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
     let code = resp.status_code();
     // Stream with a byte cap: `resp.text()` would buffer an unbounded
     // body (one huge error page × concurrent probes OOMs the isolate).
@@ -381,5 +293,99 @@ pub(crate) async fn with_timeout<T>(
     match select(future.as_mut(), deadline.as_mut()).await {
         Either::Left((value, _)) => value,
         Either::Right(((), _)) => Err(Error::from("probe timeout")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{colo_failure_note, memo_colo, parse_colo, read_capped, Error};
+    use futures_util::FutureExt as _;
+    use std::sync::OnceLock;
+
+    #[test]
+    fn capped_read_keeps_short_bodies_whole() {
+        let items = vec![Ok::<_, Error>(b"hel".to_vec()), Ok(b"lo".to_vec())];
+        let mut stream = Box::pin(futures_util::stream::iter(items));
+        let (bytes, cut) = read_capped(&mut stream, 64)
+            .now_or_never()
+            .expect("ready stream resolves")
+            .expect("ok");
+        assert_eq!(bytes, b"hello");
+        assert!(!cut);
+    }
+
+    #[test]
+    fn capped_read_stops_at_the_cap() {
+        let items = vec![Ok::<_, Error>(vec![b'a'; 10]), Ok(vec![b'b'; 10])];
+        let mut stream = Box::pin(futures_util::stream::iter(items));
+        let (bytes, cut) = read_capped(&mut stream, 12)
+            .now_or_never()
+            .expect("ready stream resolves")
+            .expect("ok");
+        let mut want = vec![b'a'; 10];
+        want.extend_from_slice(&[b'b'; 2]);
+        assert_eq!(bytes, want);
+        assert!(cut);
+    }
+
+    #[test]
+    fn capped_read_reports_stream_errors() {
+        let items = vec![
+            Ok::<_, Error>(b"ab".to_vec()),
+            Err(Error::from("boom".to_owned())),
+        ];
+        let mut stream = Box::pin(futures_util::stream::iter(items));
+        let error = read_capped(&mut stream, 64)
+            .now_or_never()
+            .expect("ready stream resolves")
+            .expect_err("must fail");
+        assert!(error.contains("boom"));
+    }
+
+    #[test]
+    fn colo_failures_explain_themselves() {
+        // Every `None` from the trace lookup becomes a "CRON" sample, so
+        // each failure mode needs a distinct log line (`wrangler tail` is
+        // the only way to see why an isolate can't resolve its colo).
+        assert_eq!(colo_failure_note(None), "colo trace request failed");
+        assert_eq!(colo_failure_note(Some(200)), "colo trace had no colo= line");
+        assert_eq!(
+            colo_failure_note(Some(403)),
+            "colo trace returned an error status"
+        );
+    }
+
+    #[test]
+    fn parses_colo_line() {
+        let body = "fl=1\nh=www.cloudflare.com\ncolo=BOM\nloc=IN\n";
+        assert_eq!(parse_colo(body).as_deref(), Some("BOM"));
+        assert_eq!(parse_colo("no colo here\n"), None);
+        assert_eq!(parse_colo("colo=\n"), None);
+    }
+
+    #[test]
+    fn colo_memo_keeps_first_success() {
+        let cache = OnceLock::new();
+        assert_eq!(
+            memo_colo(&cache, Some("BOM".to_owned())),
+            Some("BOM".to_owned())
+        );
+        // The cached isolate colo wins over later lookups.
+        assert_eq!(
+            memo_colo(&cache, Some("SIN".to_owned())),
+            Some("BOM".to_owned())
+        );
+        assert_eq!(memo_colo(&cache, None), Some("BOM".to_owned()));
+    }
+
+    #[test]
+    fn colo_memo_retries_after_failure() {
+        let cache = OnceLock::new();
+        assert_eq!(memo_colo(&cache, None), None);
+        assert!(cache.get().is_none());
+        assert_eq!(
+            memo_colo(&cache, Some("BOM".to_owned())),
+            Some("BOM".to_owned())
+        );
     }
 }

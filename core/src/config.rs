@@ -95,9 +95,7 @@ impl Site {
     /// than probing is meaningless.
     #[must_use]
     pub fn sample_cadence_min(&self, monitor: &Monitor) -> u64 {
-        let sample = monitor
-            .sample_every_min
-            .unwrap_or(self.sample_every_min);
+        let sample = monitor.sample_every_min.unwrap_or(self.sample_every_min);
         let sample = if sample == 0 {
             DEFAULT_SAMPLE_MIN
         } else {

@@ -375,6 +375,7 @@ mod tests {
     #[test]
     fn deploy_workflow_pins_actions_and_limits_tokens() {
         const WORKFLOW: &str = include_str!("../../.github/workflows/deploy.yml");
+        const IGNORE: &str = include_str!("../../.gitignore");
         assert!(
             WORKFLOW.contains("permissions:\n  contents: read"),
             "workflow must default to a read-only GITHUB_TOKEN"
@@ -411,7 +412,6 @@ mod tests {
                 "{action} must be pinned to a commit: {line}"
             );
         }
-        const IGNORE: &str = include_str!("../../.gitignore");
         assert!(IGNORE.contains(".dev.vars*"), "wrangler secrets are local");
         assert!(
             IGNORE.contains(".env*"),

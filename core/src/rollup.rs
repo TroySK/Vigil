@@ -188,9 +188,8 @@ pub fn percentile_pair(values: &[i64], p1: f64, p2: f64) -> (i64, i64) {
     let mut sorted = values.to_vec();
     sorted.sort_unstable();
     let len = sorted.len();
-    let rank = |p: f64| {
-        ((p.clamp(0.0, 100.0) / 100.0 * len as f64).ceil() as usize).clamp(1, len) - 1
-    };
+    let rank =
+        |p: f64| ((p.clamp(0.0, 100.0) / 100.0 * len as f64).ceil() as usize).clamp(1, len) - 1;
     (sorted[rank(p1)], sorted[rank(p2)])
 }
 
@@ -209,9 +208,8 @@ pub fn percentile_triple(values: &[i64], p1: f64, p2: f64, p3: f64) -> (i64, i64
     let mut sorted = values.to_vec();
     sorted.sort_unstable();
     let len = sorted.len();
-    let rank = |p: f64| {
-        ((p.clamp(0.0, 100.0) / 100.0 * len as f64).ceil() as usize).clamp(1, len) - 1
-    };
+    let rank =
+        |p: f64| ((p.clamp(0.0, 100.0) / 100.0 * len as f64).ceil() as usize).clamp(1, len) - 1;
     (sorted[rank(p1)], sorted[rank(p2)], sorted[rank(p3)])
 }
 
@@ -261,10 +259,7 @@ pub fn smooth_path(points: &[(u32, u32)]) -> String {
     m[0] = delta[0];
     m[n - 1] = delta[n - 2];
     for i in 1..n - 1 {
-        if delta[i - 1] == 0.0
-            || delta[i] == 0.0
-            || delta[i - 1].signum() != delta[i].signum()
-        {
+        if delta[i - 1] == 0.0 || delta[i] == 0.0 || delta[i - 1].signum() != delta[i].signum() {
             m[i] = 0.0;
         } else {
             let w1 = 2.0 * h[i] + h[i - 1];
@@ -355,12 +350,7 @@ pub fn sparkline_points(points: &[(i64, i64)], w: u32, h: u32) -> String {
     if points.is_empty() {
         return String::new();
     }
-    let max_ms = points
-        .iter()
-        .map(|&(_, ms)| ms)
-        .max()
-        .unwrap_or(0)
-        .max(1);
+    let max_ms = points.iter().map(|&(_, ms)| ms).max().unwrap_or(0).max(1);
     let max = max_ms as f64;
     let y_at = |ms: i64| {
         let scaled = (ms.max(0) as f64 / max) * f64::from(h.saturating_sub(4));
@@ -379,7 +369,10 @@ pub fn sparkline_points(points: &[(i64, i64)], w: u32, h: u32) -> String {
         let x = (i as f64 * step).round() as u32;
         let y = y_at(ms);
         pixels.push((x, y));
-        let _ = write!(marks, "<circle class=\"dot\" cx=\"{x}\" cy=\"{y}\" r=\"2\"/>");
+        let _ = write!(
+            marks,
+            "<circle class=\"dot\" cx=\"{x}\" cy=\"{y}\" r=\"2\"/>"
+        );
         let _ = write!(
             dots,
             "<circle class=\"hit\" cx=\"{x}\" cy=\"{y}\" r=\"7\" aria-hidden=true data-ts=\"{at}\" data-tk=\"tip\" data-ms=\"{ms}\" data-tip=\"{} UTC: {ms}ms\"/>",
@@ -540,7 +533,10 @@ pub fn sparkline(vals: &[i64], w: u32, h: u32) -> String {
         let scaled = (v.max(0) as f64 / max) * f64::from(h.saturating_sub(4));
         let y = h.saturating_sub(scaled.round() as u32 + 2);
         pixels.push((x, y));
-        let _ = write!(marks, "<circle cx=\"{x}\" cy=\"{y}\" r=\"2\" fill=\"#0969da\"/>");
+        let _ = write!(
+            marks,
+            "<circle cx=\"{x}\" cy=\"{y}\" r=\"2\" fill=\"#0969da\"/>"
+        );
     }
     format!(
         "<svg width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" role=\"img\" aria-hidden=\"true\">\

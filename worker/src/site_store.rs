@@ -135,6 +135,7 @@ impl SiteCache {
     /// Cached raw YAML, if it has not expired. `Some(None)` means the
     /// database was recently known to have no config.
     #[must_use]
+    #[allow(clippy::option_option)] // 3 states: expired/missing, known-absent, present (see doc comment)
     pub fn cached_raw(&self, now: i64) -> Option<Option<String>> {
         let guard = self
             .raw

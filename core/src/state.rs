@@ -118,13 +118,7 @@ impl Track {
         let mut downs = vec![0_i64; windows.len()];
         let froms: Vec<i64> = windows
             .iter()
-            .map(|w| {
-                if *w <= 0 {
-                    now
-                } else {
-                    now.saturating_sub(*w)
-                }
-            })
+            .map(|w| if *w <= 0 { now } else { now.saturating_sub(*w) })
             .collect();
         for g in &self.gaps {
             let end_all = g.to.unwrap_or(now).min(now);

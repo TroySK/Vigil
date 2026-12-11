@@ -74,13 +74,12 @@ pub async fn tick(env: Env) -> Result<()> {
     // first tick (transient D1 errors also retry once — `init` is
     // `IF NOT EXISTS`, so the extra DDL is harmless).
     let mut bootstrapped = false;
-    let kv = match db.kv_map(&state_query).await {
-        Ok(map) => map,
-        Err(_) => {
-            db.init().await?;
-            bootstrapped = true;
-            db.kv_map(&state_query).await?
-        }
+    let kv = if let Ok(map) = db.kv_map(&state_query).await {
+        map
+    } else {
+        db.init().await?;
+        bootstrapped = true;
+        db.kv_map(&state_query).await?
     };
     // Schema self-heal, once ever: CI migrations own DDL; the tick only
     // covers fresh/manual databases, records its marker in the same write
@@ -240,7 +239,7 @@ pub async fn tick(env: Env) -> Result<()> {
         writes.extend(prune_stmts(&db, now)?);
     }
     db.batch(writes).await?;
-    notify_all(&site, &pending_hooks, now, hook_budget(due_monitors.len())).await;
+    notify_all(site, &pending_hooks, now, hook_budget(due_monitors.len())).await;
     Ok(())
 }
 
@@ -435,6 +434,437 @@ fn hash_id(id: &str) -> u64 {
 /// restarts don't reshuffle the fleet.
 fn stagger_offset(id: &str, every_secs: u64) -> u64 {
     hash_id(id) % every_secs.max(1)
+}
+
+/// Cap for a gap's accumulated `why` text: each failing tick appends
+/// `" | {reason}"`, so a month-long outage would otherwise grow one TEXT
+/// value (and every copy of it) without bound.
+pub const MAX_WHY_LEN: usize = 500;
+
+/// Truncate `s` to at most [`MAX_WHY_LEN`] bytes on a char boundary.
+fn cap_why(s: &str) -> &str {
+    if s.len() <= MAX_WHY_LEN {
+        return s;
+    }
+    let mut end = MAX_WHY_LEN;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// One sample row (only when `want_sample`) plus gap open/close maintenance,
+/// as prepared statements for the end-of-tick write batch. `open` is this
+/// monitor's unterminated gap, if any. Decision logic mirrors the old
+/// executing version exactly.
+#[allow(clippy::too_many_arguments)] // args are the record fields in DB column order
+fn record_stmts(
+    db: &Db,
+    id: &str,
+    now: i64,
+    seen: &Seen,
+    verdict: &Say,
+    location: &str,
+    open: Option<&Gap>,
+    want_sample: bool,
+) -> Result<Vec<D1PreparedStatement>> {
+    let mut out = Vec::with_capacity(4);
+    if want_sample {
+        let up_flag = i64::from(verdict.up);
+        let elapsed_ms = i64::try_from(seen.ms).unwrap_or(i64::MAX);
+        out.push(
+            db.q("INSERT INTO samples (id, at, ms, up, place) VALUES (?1, ?2, ?3, ?4, ?5)")
+                .bind(&[
+                    id.into(),
+                    num(now),
+                    num(elapsed_ms),
+                    num(up_flag),
+                    location.into(),
+                ])?,
+        );
+        // Keep the detail page's per-region status a primary-key lookup
+        // instead of a scan of every retained sample (see reads.rs). This
+        // stays current on failures too: status needs the newest probe,
+        // not the newest successful one.
+        out.push(db.q(region_upsert_sql()).bind(&[
+            id.into(),
+            location.into(),
+            num(now),
+            num(elapsed_ms),
+            num(up_flag),
+        ])?);
+        // Daily latency rollups are chart data: only a successful probe may
+        // create or replace the day's point. A failed probe's elapsed time
+        // is time-to-failure, not latency, and must not mask an earlier
+        // success.
+        if writes_latency_rollups(verdict.up) {
+            // One representative row per UTC day backs long-range
+            // sparklines: the newest successful sample wins.
+            out.push(db.q(daily_upsert_sql()).bind(&[
+                id.into(),
+                num(day_start(now)),
+                num(now),
+                num(elapsed_ms),
+                num(up_flag),
+                location.into(),
+            ])?);
+            // Long-range regional sparklines read one row per origin/day.
+            out.push(db.q(region_daily_upsert_sql()).bind(&[
+                id.into(),
+                location.into(),
+                num(day_start(now)),
+                num(now),
+                num(elapsed_ms),
+                num(up_flag),
+            ])?);
+        }
+    }
+    let mut track = Track::default();
+    if let Some(gap) = open {
+        track.gaps.push(Gap {
+            at: gap.at,
+            to: None,
+            why: gap.why.clone(),
+        });
+    }
+    if verdict.up {
+        if track.note_up(now) {
+            out.push(db.q(close_gap_sql()).bind(&[num(now), id.into()])?);
+        }
+    } else if track.note_down(now, &verdict.why) {
+        if let Some(gap) = open {
+            // Steady failures with an unchanged (possibly capped) reason
+            // skip the rewrite: an identical UPDATE every tick costs a D1
+            // write per failing monitor for no state change.
+            if let Some(why) = gap_why_update(gap, &verdict.why) {
+                out.push(db.q(why_gap_sql()).bind(&[why.into(), id.into()])?);
+            }
+        } else {
+            out.push(
+                db.q("INSERT INTO gaps (id, at, upto, why) VALUES (?1, ?2, NULL, ?3)")
+                    .bind(&[id.into(), num(now), verdict.why.clone().into()])?,
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// Midnight UTC starting the day containing `at`.
+fn day_start(at: i64) -> i64 {
+    at - at.rem_euclid(SECS_PER_DAY)
+}
+
+/// Whether this probe may write the daily latency rollups. Failed probes
+/// still land in `samples` (for status and downtime history) and
+/// `region_latest` (for current status), but their elapsed time is
+/// time-to-failure, not latency.
+fn writes_latency_rollups(up: bool) -> bool {
+    up
+}
+
+/// Daily rollup upsert used by [`record_stmts`]. The newest successful
+/// sample in a day replaces the previous representative (no averaging), so
+/// long-range charts keep an honest point-in-time reading.
+fn daily_upsert_sql() -> &'static str {
+    "INSERT INTO monitor_daily (id, day, at, ms, up, place) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id, day) DO UPDATE SET at = excluded.at, ms = excluded.ms, up = excluded.up, place = excluded.place"
+}
+
+/// Per-region latest upsert used by [`record_stmts`]. Only one row per
+/// monitor/origin survives, so the detail page reads a bounded table
+/// instead of grouping the raw sample history.
+fn region_upsert_sql() -> &'static str {
+    "INSERT INTO region_latest (id, place, at, ms, up) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(id, place) DO UPDATE SET at = excluded.at, ms = excluded.ms, up = excluded.up"
+}
+
+/// Per-region daily upsert used by [`record_stmts`]. One row per monitor,
+/// origin, and UTC day, newest successful sample wins (same contract as
+/// [`daily_upsert_sql`]).
+fn region_daily_upsert_sql() -> &'static str {
+    "INSERT INTO region_daily (id, place, day, at, ms, up) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id, place, day) DO UPDATE SET at = excluded.at, ms = excluded.ms, up = excluded.up"
+}
+
+/// Close a monitor's open gaps: every unterminated row, so one recovery
+/// converges legacy duplicates at once (was: newest-only, needing N ticks
+/// to drain N dupes while bars double-counted the remainder as downtime).
+fn close_gap_sql() -> &'static str {
+    "UPDATE gaps SET upto = ?1 WHERE id = ?2 AND upto IS NULL"
+}
+
+/// Append a failure reason to one monitor's open gap: same newest-only
+/// targeting as [`close_gap_sql`].
+fn why_gap_sql() -> &'static str {
+    "UPDATE gaps SET why = ?1 WHERE rowid = (SELECT rowid FROM gaps WHERE id = ?2 AND upto IS NULL ORDER BY at DESC LIMIT 1)"
+}
+
+/// Appended gap text for another failing tick, or `None` when the capped
+/// text equals the stored text (steady failure at the cap: no write).
+fn gap_why_update(open: &Gap, verdict_why: &str) -> Option<String> {
+    let joined = format!("{} | {}", open.why, verdict_why);
+    let capped = cap_why(&joined);
+    (capped != open.why).then(|| capped.to_owned())
+}
+
+/// Webhook plan for one verdict: the `fails:` value to persist, the
+/// `alert:` marker to persist (if any), and whether to page (with the
+/// new state) after the write batch lands.
+struct AlertPlan {
+    fails: i64,
+    marker: Option<&'static str>,
+    notify: Option<bool>,
+}
+
+/// Pure alert bookkeeping behind the tick's alert pass.
+///
+/// Consecutive-failure grace: page on down-transitions only after
+/// `grace` failing ticks in a row. A recovery always notifies (flap
+/// control is the caller's job via mute, not ours).
+fn plan_alert(prev_fails: i64, was_up: bool, verdict_up: bool, grace: i64) -> AlertPlan {
+    if verdict_up {
+        return AlertPlan {
+            fails: 0,
+            // A recovery flips the marker alongside the page; a steady up
+            // leaves it untouched, exactly like the old executing version.
+            marker: (!was_up).then_some("1"),
+            notify: (!was_up).then_some(true),
+        };
+    }
+    let fails = prev_fails.saturating_add(1);
+    if was_up && fails >= grace {
+        AlertPlan {
+            fails,
+            marker: Some("0"),
+            notify: Some(false),
+        }
+    } else {
+        AlertPlan {
+            fails,
+            marker: (!was_up).then_some("0"),
+            notify: None,
+        }
+    }
+}
+
+/// Free-plan ceiling for subrequests made by one Worker invocation. Probes,
+/// the colo lookup, D1 round trips, and webhook deliveries all share it.
+pub const SUBREQUEST_CEILING: usize = 50;
+/// Worst-case per-tick subrequests that are not probes or webhooks: colo
+/// lookup (1), chunked `kv_map`/`open_gaps`/`first_by_monitor` reads, the
+/// chunked write batch, and the daily prune batch. Kept conservative so a
+/// fleet-wide flap can never push a tick over the ceiling.
+pub const SUBREQUEST_OVERHEAD: usize = 10;
+/// Concurrent probes per wave.
+const PROBE_WAVE: usize = 25;
+
+/// Deliveries left after every due probe and the fixed overhead. Probes are
+/// never traded away for webhooks: when a fleet is large enough that the
+/// probes alone fill the ceiling, this returns zero and the tick logs the
+/// truncation. On the paid plan (1000 subrequests) the cap is still useful
+/// as a burst limiter.
+fn hook_budget(due_monitors: usize) -> usize {
+    SUBREQUEST_CEILING
+        .saturating_sub(SUBREQUEST_OVERHEAD.saturating_add(due_monitors))
+        .min(MAX_HOOK_DELIVERIES)
+}
+
+/// Number of deliveries to keep from `total`, given the remaining budget.
+fn cap_len(total: usize, budget: usize) -> usize {
+    total.min(budget)
+}
+
+/// Fire all configured webhooks for every pending transition.
+/// Best-effort by design: delivery never fails the tick, and the alert
+/// markers are already in the write batch before this runs, so a failed
+/// tick can't double-page. Deliveries run concurrently in small waves so
+/// a fleet-wide flap doesn't serialize into minutes of wall time (each
+/// hook still races its own [`HOOK_TIMEOUT_MS`] deadline). Failures are
+/// logged (host + error, never the body) so `wrangler tail` shows drops.
+async fn notify_all(site: &Site, pending: &[(String, bool, String)], now: i64, budget: usize) {
+    let deliveries = plan_deliveries(site, pending, now);
+    let keep = cap_len(deliveries.len(), budget);
+    if keep < deliveries.len() {
+        console_log!(
+            "webhooks: truncating {} deliveries to {keep} (subrequest budget)",
+            deliveries.len()
+        );
+    }
+    let capped = &deliveries[..keep];
+    for wave in capped.chunks(HOOK_WAVE) {
+        let sends = wave.iter().map(|(hook, body)| async move {
+            if let Err(e) = fire_hook(hook, body).await {
+                console_log!("hook {} failed: {e}", hook_host(&hook.url));
+            }
+        });
+        join_all(sends).await;
+    }
+}
+
+/// Max concurrent webhook deliveries per wave: bounds subrequest bursts
+/// on fleet-wide flaps without serializing the common single-page case.
+pub const HOOK_WAVE: usize = 5;
+
+/// Max total webhook deliveries per tick (see [`notify_all`]).
+pub const MAX_HOOK_DELIVERIES: usize = 40;
+
+/// Host for webhook failure logs (never the body).
+fn hook_host(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_else(|| "invalid-url".to_owned())
+}
+
+/// Percent-encode a form value (`application/x-www-form-urlencoded`).
+fn form_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else if byte == b' ' {
+            out.push('+');
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Render every (transition × hook) delivery up front (pure): the send
+/// phase is just concurrent I/O over this list.
+fn plan_deliveries<'a>(
+    site: &'a Site,
+    pending: &[(String, bool, String)],
+    now: i64,
+) -> Vec<(&'a Hook, String)> {
+    let stamp = vigil_core::time_label(now);
+    let mut out = Vec::with_capacity(pending.len().saturating_mul(site.notify.hooks.len()));
+    for (name, up, why) in pending {
+        for hook in &site.notify.hooks {
+            out.push((hook, views::fill(&hook.text, name, *up, why, &stamp)));
+        }
+    }
+    out
+}
+
+/// Webhook delivery deadline: a hung receiver must not stall the tick.
+pub const HOOK_TIMEOUT_MS: u64 = 10_000;
+
+/// Deliver one webhook (`json` mode or form-encoded fallback). Single
+/// timeout layer (the caller does not wrap again); errors propagate as
+/// strings for logging — never fails the tick.
+async fn fire_hook(hook: &Hook, body: &str) -> std::result::Result<(), String> {
+    let method = match hook.method.to_ascii_uppercase().as_str() {
+        "GET" => Method::Get,
+        "POST" => Method::Post,
+        "PUT" => Method::Put,
+        "PATCH" => Method::Patch,
+        "DELETE" => Method::Delete,
+        "HEAD" => Method::Head,
+        "OPTIONS" => Method::Options,
+        other => return Err(format!("unsupported method {other}")),
+    };
+    let mut init = RequestInit::new();
+    init.with_method(method);
+    if hook.mode == "json" {
+        let headers = Headers::new();
+        // Worker `Headers::set` only fails on an invalid name/value, which
+        // cannot happen for this literal; log-and-continue keeps one bad
+        // hook from failing the whole tick.
+        if let Err(e) = headers.set("content-type", "application/json") {
+            console_log!("hook header failed: {e}");
+        }
+        init.with_headers(headers);
+        let payload = serde_json::json!({ "text": body }).to_string();
+        init.with_body(Some(wasm_bindgen::JsValue::from_str(&payload)));
+    } else {
+        let headers = Headers::new();
+        if let Err(e) = headers.set("content-type", "application/x-www-form-urlencoded") {
+            console_log!("hook header failed: {e}");
+        }
+        init.with_headers(headers);
+        let payload = format!("text={}", form_encode(body));
+        init.with_body(Some(wasm_bindgen::JsValue::from_str(&payload)));
+    }
+    let req = Request::new_with_init(&hook.url, &init).map_err(|e| e.to_string())?;
+    // Webhook delivery is best-effort: a failing or hanging endpoint must
+    // not fail the cron tick or block other hooks.
+    with_timeout(Fetch::Request(req).send(), HOOK_TIMEOUT_MS)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Whether retention sweeping runs on a tick landing at `now_secs`: the
+/// first five minutes after 03:00 UTC, when fetch traffic is lowest.
+fn prune_due(now_secs: i64) -> bool {
+    const START: i64 = 3 * 3_600;
+    const LEN: i64 = 300;
+    (START..START + LEN).contains(&now_secs.rem_euclid(SECS_PER_DAY))
+}
+
+/// Rows removed per prune statement: the daily sweep pushes [`PRUNE_CHUNKS`]
+/// bounded statements per table into the same write batch, draining a full
+/// day of split-cadence volume (~9k gap/steady rows + ~1k hourly samples
+/// at 30 monitors) without one giant DELETE stalling D1 mid-tick.
+pub const PRUNE_CHUNK: i64 = 20_000;
+/// Prune statements per table per daily sweep (see [`PRUNE_CHUNK`]).
+pub const PRUNE_CHUNKS: usize = 5;
+
+/// Retention-window DELETEs as prepared statements, folded into the
+/// end-of-tick write batch so sweeping costs no extra round trip.
+///
+/// Each statement deletes at most [`PRUNE_CHUNK`] rows via an inner
+/// `SELECT rowid ... LIMIT`: portable across SQLite/D1 (a bare
+/// `DELETE ... LIMIT` is a dialect risk) and bounded per statement.
+fn prune_stmts(db: &Db, now: i64) -> Result<Vec<D1PreparedStatement>> {
+    let cutoff = now.saturating_sub(crate::db::RETENTION_SECS);
+    let mut out = Vec::with_capacity(4 * PRUNE_CHUNKS);
+    for _ in 0..PRUNE_CHUNKS {
+        out.push(
+            db.q(prune_samples_sql())
+                .bind(&[num(cutoff), num(PRUNE_CHUNK)])?,
+        );
+        out.push(
+            db.q(prune_gaps_sql())
+                .bind(&[num(cutoff), num(PRUNE_CHUNK)])?,
+        );
+        out.push(
+            db.q(prune_daily_sql())
+                .bind(&[num(cutoff), num(PRUNE_CHUNK)])?,
+        );
+        out.push(
+            db.q(prune_region_daily_sql())
+                .bind(&[num(cutoff), num(PRUNE_CHUNK)])?,
+        );
+    }
+    Ok(out)
+}
+
+/// Exact prune text, exposed so tests execute the shipped statements
+/// against bundled SQLite. Oldest rows go first (`ORDER BY`): without it
+/// each `LIMIT` chunk removes an arbitrary set and the sweep may never
+/// converge on the oldest rows.
+fn prune_samples_sql() -> &'static str {
+    "DELETE FROM samples WHERE rowid IN (SELECT rowid FROM samples WHERE at < ?1 ORDER BY at ASC, rowid ASC LIMIT ?2)"
+}
+
+/// Exact prune text, exposed so tests execute the shipped statements
+/// against bundled SQLite.
+fn prune_gaps_sql() -> &'static str {
+    "DELETE FROM gaps WHERE rowid IN (SELECT rowid FROM gaps WHERE upto IS NOT NULL AND upto < ?1 ORDER BY upto ASC, rowid ASC LIMIT ?2)"
+}
+
+/// Exact prune text for the daily rollup, exposed so tests execute the
+/// shipped statement against bundled SQLite. One row per monitor per day
+/// still grows forever without its own retention sweep.
+fn prune_daily_sql() -> &'static str {
+    "DELETE FROM monitor_daily WHERE rowid IN (SELECT rowid FROM monitor_daily WHERE day < ?1 ORDER BY day ASC, rowid ASC LIMIT ?2)"
+}
+
+/// Retention sweep for the per-region daily rollup. It has the same
+/// unbounded-growth shape as `monitor_daily` and backs the same 90-day
+/// detail ranges, so it shares the retention cutoff and chunk size.
+fn prune_region_daily_sql() -> &'static str {
+    "DELETE FROM region_daily WHERE rowid IN (SELECT rowid FROM region_daily WHERE day < ?1 ORDER BY day ASC, rowid ASC LIMIT ?2)"
 }
 
 #[cfg(test)]
@@ -1045,8 +1475,14 @@ mod tests {
     fn no_hooks_no_deliveries() {
         let site = Site::default();
         let pending = vec![("A".to_owned(), false, "refused".to_owned())];
-        assert!(plan_deliveries(&site, &pending, 1_000).is_empty());
-        assert!(plan_deliveries(&site, &[], 1_000).is_empty());
+        assert_eq!(
+            plan_deliveries(&site, &pending, 1_000),
+            [] as [(&vigil_core::config::Hook, std::string::String); 0]
+        );
+        assert_eq!(
+            plan_deliveries(&site, &[], 1_000),
+            [] as [(&vigil_core::config::Hook, std::string::String); 0]
+        );
     }
 
     #[test]
@@ -1148,7 +1584,7 @@ mod tests {
                 "sample:b".to_owned(),
             ]
         );
-        assert!(state_keys(&[]).is_empty());
+        assert_eq!(state_keys(&[]), [] as [std::string::String; 0]);
     }
 
     #[test]
@@ -1174,434 +1610,4 @@ mod tests {
             .collect();
         assert!(phases.len() > 1, "offsets must spread, got {phases:?}");
     }
-}
-
-/// Cap for a gap's accumulated `why` text: each failing tick appends
-/// `" | {reason}"`, so a month-long outage would otherwise grow one TEXT
-/// value (and every copy of it) without bound.
-pub const MAX_WHY_LEN: usize = 500;
-
-/// Truncate `s` to at most [`MAX_WHY_LEN`] bytes on a char boundary.
-fn cap_why(s: &str) -> &str {
-    if s.len() <= MAX_WHY_LEN {
-        return s;
-    }
-    let mut end = MAX_WHY_LEN;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
-/// One sample row (only when `want_sample`) plus gap open/close maintenance,
-/// as prepared statements for the end-of-tick write batch. `open` is this
-/// monitor's unterminated gap, if any. Decision logic mirrors the old
-/// executing version exactly.
-fn record_stmts(
-    db: &Db,
-    id: &str,
-    now: i64,
-    seen: &Seen,
-    verdict: &Say,
-    location: &str,
-    open: Option<&Gap>,
-    want_sample: bool,
-) -> Result<Vec<D1PreparedStatement>> {
-    let mut out = Vec::with_capacity(4);
-    if want_sample {
-        let up_flag = i64::from(verdict.up);
-        let elapsed_ms = i64::try_from(seen.ms).unwrap_or(i64::MAX);
-        out.push(
-            db.q("INSERT INTO samples (id, at, ms, up, place) VALUES (?1, ?2, ?3, ?4, ?5)")
-                .bind(&[
-                    id.into(),
-                    num(now),
-                    num(elapsed_ms),
-                    num(up_flag),
-                    location.into(),
-                ])?,
-        );
-        // Keep the detail page's per-region status a primary-key lookup
-        // instead of a scan of every retained sample (see reads.rs). This
-        // stays current on failures too: status needs the newest probe,
-        // not the newest successful one.
-        out.push(db.q(region_upsert_sql()).bind(&[
-            id.into(),
-            location.into(),
-            num(now),
-            num(elapsed_ms),
-            num(up_flag),
-        ])?);
-        // Daily latency rollups are chart data: only a successful probe may
-        // create or replace the day's point. A failed probe's elapsed time
-        // is time-to-failure, not latency, and must not mask an earlier
-        // success.
-        if writes_latency_rollups(verdict.up) {
-            // One representative row per UTC day backs long-range
-            // sparklines: the newest successful sample wins.
-            out.push(db.q(daily_upsert_sql()).bind(&[
-                id.into(),
-                num(day_start(now)),
-                num(now),
-                num(elapsed_ms),
-                num(up_flag),
-                location.into(),
-            ])?);
-            // Long-range regional sparklines read one row per origin/day.
-            out.push(db.q(region_daily_upsert_sql()).bind(&[
-                id.into(),
-                location.into(),
-                num(day_start(now)),
-                num(now),
-                num(elapsed_ms),
-                num(up_flag),
-            ])?);
-        }
-    }
-    let mut track = Track::default();
-    if let Some(gap) = open {
-        track.gaps.push(Gap {
-            at: gap.at,
-            to: None,
-            why: gap.why.clone(),
-        });
-    }
-    if verdict.up {
-        if track.note_up(now) {
-            out.push(db.q(close_gap_sql()).bind(&[num(now), id.into()])?);
-        }
-    } else if track.note_down(now, &verdict.why) {
-        if let Some(gap) = open {
-            // Steady failures with an unchanged (possibly capped) reason
-            // skip the rewrite: an identical UPDATE every tick costs a D1
-            // write per failing monitor for no state change.
-            if let Some(why) = gap_why_update(gap, &verdict.why) {
-                out.push(db.q(why_gap_sql()).bind(&[why.into(), id.into()])?);
-            }
-        } else {
-            out.push(
-                db.q("INSERT INTO gaps (id, at, upto, why) VALUES (?1, ?2, NULL, ?3)")
-                    .bind(&[id.into(), num(now), verdict.why.clone().into()])?,
-            );
-        }
-    }
-    Ok(out)
-}
-
-/// Midnight UTC starting the day containing `at`.
-fn day_start(at: i64) -> i64 {
-    at - at.rem_euclid(SECS_PER_DAY)
-}
-
-/// Whether this probe may write the daily latency rollups. Failed probes
-/// still land in `samples` (for status and downtime history) and
-/// `region_latest` (for current status), but their elapsed time is
-/// time-to-failure, not latency.
-fn writes_latency_rollups(up: bool) -> bool {
-    up
-}
-
-/// Daily rollup upsert used by [`record_stmts`]. The newest successful
-/// sample in a day replaces the previous representative (no averaging), so
-/// long-range charts keep an honest point-in-time reading.
-fn daily_upsert_sql() -> &'static str {
-    "INSERT INTO monitor_daily (id, day, at, ms, up, place) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id, day) DO UPDATE SET at = excluded.at, ms = excluded.ms, up = excluded.up, place = excluded.place"
-}
-
-/// Per-region latest upsert used by [`record_stmts`]. Only one row per
-/// monitor/origin survives, so the detail page reads a bounded table
-/// instead of grouping the raw sample history.
-fn region_upsert_sql() -> &'static str {
-    "INSERT INTO region_latest (id, place, at, ms, up) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(id, place) DO UPDATE SET at = excluded.at, ms = excluded.ms, up = excluded.up"
-}
-
-/// Per-region daily upsert used by [`record_stmts`]. One row per monitor,
-/// origin, and UTC day, newest successful sample wins (same contract as
-/// [`daily_upsert_sql`]).
-fn region_daily_upsert_sql() -> &'static str {
-    "INSERT INTO region_daily (id, place, day, at, ms, up) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(id, place, day) DO UPDATE SET at = excluded.at, ms = excluded.ms, up = excluded.up"
-}
-
-/// Close a monitor's open gaps: every unterminated row, so one recovery
-/// converges legacy duplicates at once (was: newest-only, needing N ticks
-/// to drain N dupes while bars double-counted the remainder as downtime).
-fn close_gap_sql() -> &'static str {
-    "UPDATE gaps SET upto = ?1 WHERE id = ?2 AND upto IS NULL"
-}
-
-/// Append a failure reason to one monitor's open gap: same newest-only
-/// targeting as [`close_gap_sql`].
-fn why_gap_sql() -> &'static str {
-    "UPDATE gaps SET why = ?1 WHERE rowid = (SELECT rowid FROM gaps WHERE id = ?2 AND upto IS NULL ORDER BY at DESC LIMIT 1)"
-}
-
-/// Appended gap text for another failing tick, or `None` when the capped
-/// text equals the stored text (steady failure at the cap: no write).
-fn gap_why_update(open: &Gap, verdict_why: &str) -> Option<String> {
-    let joined = format!("{} | {}", open.why, verdict_why);
-    let capped = cap_why(&joined);
-    (capped != open.why).then(|| capped.to_owned())
-}
-
-/// Webhook plan for one verdict: the `fails:` value to persist, the
-/// `alert:` marker to persist (if any), and whether to page (with the
-/// new state) after the write batch lands.
-struct AlertPlan {
-    fails: i64,
-    marker: Option<&'static str>,
-    notify: Option<bool>,
-}
-
-/// Pure alert bookkeeping behind the tick's alert pass.
-///
-/// Consecutive-failure grace: page on down-transitions only after
-/// `grace` failing ticks in a row. A recovery always notifies (flap
-/// control is the caller's job via mute, not ours).
-fn plan_alert(prev_fails: i64, was_up: bool, verdict_up: bool, grace: i64) -> AlertPlan {
-    if verdict_up {
-        return AlertPlan {
-            fails: 0,
-            // A recovery flips the marker alongside the page; a steady up
-            // leaves it untouched, exactly like the old executing version.
-            marker: (!was_up).then_some("1"),
-            notify: (!was_up).then_some(true),
-        };
-    }
-    let fails = prev_fails.saturating_add(1);
-    if was_up && fails >= grace {
-        AlertPlan {
-            fails,
-            marker: Some("0"),
-            notify: Some(false),
-        }
-    } else {
-        AlertPlan {
-            fails,
-            marker: (!was_up).then_some("0"),
-            notify: None,
-        }
-    }
-}
-
-/// Free-plan ceiling for subrequests made by one Worker invocation. Probes,
-/// the colo lookup, D1 round trips, and webhook deliveries all share it.
-pub const SUBREQUEST_CEILING: usize = 50;
-/// Worst-case per-tick subrequests that are not probes or webhooks: colo
-/// lookup (1), chunked `kv_map`/`open_gaps`/`first_by_monitor` reads, the
-/// chunked write batch, and the daily prune batch. Kept conservative so a
-/// fleet-wide flap can never push a tick over the ceiling.
-pub const SUBREQUEST_OVERHEAD: usize = 10;
-/// Concurrent probes per wave.
-const PROBE_WAVE: usize = 25;
-
-/// Deliveries left after every due probe and the fixed overhead. Probes are
-/// never traded away for webhooks: when a fleet is large enough that the
-/// probes alone fill the ceiling, this returns zero and the tick logs the
-/// truncation. On the paid plan (1000 subrequests) the cap is still useful
-/// as a burst limiter.
-fn hook_budget(due_monitors: usize) -> usize {
-    SUBREQUEST_CEILING
-        .saturating_sub(SUBREQUEST_OVERHEAD.saturating_add(due_monitors))
-        .min(MAX_HOOK_DELIVERIES)
-}
-
-/// Number of deliveries to keep from `total`, given the remaining budget.
-fn cap_len(total: usize, budget: usize) -> usize {
-    total.min(budget)
-}
-
-/// Fire all configured webhooks for every pending transition.
-/// Best-effort by design: delivery never fails the tick, and the alert
-/// markers are already in the write batch before this runs, so a failed
-/// tick can't double-page. Deliveries run concurrently in small waves so
-/// a fleet-wide flap doesn't serialize into minutes of wall time (each
-/// hook still races its own [`HOOK_TIMEOUT_MS`] deadline). Failures are
-/// logged (host + error, never the body) so `wrangler tail` shows drops.
-async fn notify_all(site: &Site, pending: &[(String, bool, String)], now: i64, budget: usize) {
-    let deliveries = plan_deliveries(site, pending, now);
-    let keep = cap_len(deliveries.len(), budget);
-    if keep < deliveries.len() {
-        console_log!(
-            "webhooks: truncating {} deliveries to {keep} (subrequest budget)",
-            deliveries.len()
-        );
-    }
-    let capped = &deliveries[..keep];
-    for wave in capped.chunks(HOOK_WAVE) {
-        let sends = wave.iter().map(|(hook, body)| async move {
-            if let Err(e) = fire_hook(hook, body).await {
-                console_log!("hook {} failed: {e}", hook_host(&hook.url));
-            }
-        });
-        join_all(sends).await;
-    }
-}
-
-/// Max concurrent webhook deliveries per wave: bounds subrequest bursts
-/// on fleet-wide flaps without serializing the common single-page case.
-pub const HOOK_WAVE: usize = 5;
-
-/// Max total webhook deliveries per tick (see [`notify_all`]).
-pub const MAX_HOOK_DELIVERIES: usize = 40;
-
-/// Host for webhook failure logs (never the body).
-fn hook_host(url: &str) -> String {
-    url::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_owned))
-        .unwrap_or_else(|| "invalid-url".to_owned())
-}
-
-/// Percent-encode a form value (`application/x-www-form-urlencoded`).
-fn form_encode(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        if matches!(byte, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~') {
-            out.push(byte as char);
-        } else if byte == b' ' {
-            out.push('+');
-        } else {
-            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("%{byte:02X}"));
-        }
-    }
-    out
-}
-
-/// Render every (transition × hook) delivery up front (pure): the send
-/// phase is just concurrent I/O over this list.
-fn plan_deliveries<'a>(
-    site: &'a Site,
-    pending: &[(String, bool, String)],
-    now: i64,
-) -> Vec<(&'a Hook, String)> {
-    let stamp = vigil_core::time_label(now);
-    let mut out = Vec::with_capacity(pending.len().saturating_mul(site.notify.hooks.len()));
-    for (name, up, why) in pending {
-        for hook in &site.notify.hooks {
-            out.push((hook, views::fill(&hook.text, name, *up, why, &stamp)));
-        }
-    }
-    out
-}
-
-/// Webhook delivery deadline: a hung receiver must not stall the tick.
-pub const HOOK_TIMEOUT_MS: u64 = 10_000;
-
-/// Deliver one webhook (`json` mode or form-encoded fallback). Single
-/// timeout layer (the caller does not wrap again); errors propagate as
-/// strings for logging — never fails the tick.
-async fn fire_hook(hook: &Hook, body: &str) -> std::result::Result<(), String> {
-    let method = match hook.method.to_ascii_uppercase().as_str() {
-        "GET" => Method::Get,
-        "POST" => Method::Post,
-        "PUT" => Method::Put,
-        "PATCH" => Method::Patch,
-        "DELETE" => Method::Delete,
-        "HEAD" => Method::Head,
-        "OPTIONS" => Method::Options,
-        other => return Err(format!("unsupported method {other}")),
-    };
-    let mut init = RequestInit::new();
-    init.with_method(method);
-    if hook.mode == "json" {
-        let headers = Headers::new();
-        // Worker `Headers::set` only fails on an invalid name/value, which
-        // cannot happen for this literal; log-and-continue keeps one bad
-        // hook from failing the whole tick.
-        if let Err(e) = headers.set("content-type", "application/json") {
-            console_log!("hook header failed: {e}");
-        }
-        init.with_headers(headers);
-        let payload = serde_json::json!({ "text": body }).to_string();
-        init.with_body(Some(wasm_bindgen::JsValue::from_str(&payload)));
-    } else {
-        let headers = Headers::new();
-        if let Err(e) = headers.set("content-type", "application/x-www-form-urlencoded") {
-            console_log!("hook header failed: {e}");
-        }
-        init.with_headers(headers);
-        let payload = format!("text={}", form_encode(body));
-        init.with_body(Some(wasm_bindgen::JsValue::from_str(&payload)));
-    }
-    let req = Request::new_with_init(&hook.url, &init).map_err(|e| e.to_string())?;
-    // Webhook delivery is best-effort: a failing or hanging endpoint must
-    // not fail the cron tick or block other hooks.
-    with_timeout(Fetch::Request(req).send(), HOOK_TIMEOUT_MS)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-/// Whether retention sweeping runs on a tick landing at `now_secs`: the
-/// first five minutes after 03:00 UTC, when fetch traffic is lowest.
-fn prune_due(now_secs: i64) -> bool {
-    const START: i64 = 3 * 3_600;
-    const LEN: i64 = 300;
-    (START..START + LEN).contains(&now_secs.rem_euclid(SECS_PER_DAY))
-}
-
-/// Rows removed per prune statement: the daily sweep pushes [`PRUNE_CHUNKS`]
-/// bounded statements per table into the same write batch, draining a full
-/// day of split-cadence volume (~9k gap/steady rows + ~1k hourly samples
-/// at 30 monitors) without one giant DELETE stalling D1 mid-tick.
-pub const PRUNE_CHUNK: i64 = 20_000;
-/// Prune statements per table per daily sweep (see [`PRUNE_CHUNK`]).
-pub const PRUNE_CHUNKS: usize = 5;
-
-/// Retention-window DELETEs as prepared statements, folded into the
-/// end-of-tick write batch so sweeping costs no extra round trip.
-///
-/// Each statement deletes at most [`PRUNE_CHUNK`] rows via an inner
-/// `SELECT rowid ... LIMIT`: portable across SQLite/D1 (a bare
-/// `DELETE ... LIMIT` is a dialect risk) and bounded per statement.
-fn prune_stmts(db: &Db, now: i64) -> Result<Vec<D1PreparedStatement>> {
-    let cutoff = now.saturating_sub(crate::db::RETENTION_SECS);
-    let mut out = Vec::with_capacity(4 * PRUNE_CHUNKS);
-    for _ in 0..PRUNE_CHUNKS {
-        out.push(
-            db.q(prune_samples_sql())
-                .bind(&[num(cutoff), num(PRUNE_CHUNK)])?,
-        );
-        out.push(
-            db.q(prune_gaps_sql())
-                .bind(&[num(cutoff), num(PRUNE_CHUNK)])?,
-        );
-        out.push(
-            db.q(prune_daily_sql())
-                .bind(&[num(cutoff), num(PRUNE_CHUNK)])?,
-        );
-        out.push(
-            db.q(prune_region_daily_sql())
-                .bind(&[num(cutoff), num(PRUNE_CHUNK)])?,
-        );
-    }
-    Ok(out)
-}
-
-/// Exact prune text, exposed so tests execute the shipped statements
-/// against bundled SQLite. Oldest rows go first (`ORDER BY`): without it
-/// each `LIMIT` chunk removes an arbitrary set and the sweep may never
-/// converge on the oldest rows.
-fn prune_samples_sql() -> &'static str {
-    "DELETE FROM samples WHERE rowid IN (SELECT rowid FROM samples WHERE at < ?1 ORDER BY at ASC, rowid ASC LIMIT ?2)"
-}
-
-/// Exact prune text, exposed so tests execute the shipped statements
-/// against bundled SQLite.
-fn prune_gaps_sql() -> &'static str {
-    "DELETE FROM gaps WHERE rowid IN (SELECT rowid FROM gaps WHERE upto IS NOT NULL AND upto < ?1 ORDER BY upto ASC, rowid ASC LIMIT ?2)"
-}
-
-/// Exact prune text for the daily rollup, exposed so tests execute the
-/// shipped statement against bundled SQLite. One row per monitor per day
-/// still grows forever without its own retention sweep.
-fn prune_daily_sql() -> &'static str {
-    "DELETE FROM monitor_daily WHERE rowid IN (SELECT rowid FROM monitor_daily WHERE day < ?1 ORDER BY day ASC, rowid ASC LIMIT ?2)"
-}
-
-/// Retention sweep for the per-region daily rollup. It has the same
-/// unbounded-growth shape as `monitor_daily` and backs the same 90-day
-/// detail ranges, so it shares the retention cutoff and chunk size.
-fn prune_region_daily_sql() -> &'static str {
-    "DELETE FROM region_daily WHERE rowid IN (SELECT rowid FROM region_daily WHERE day < ?1 ORDER BY day ASC, rowid ASC LIMIT ?2)"
 }

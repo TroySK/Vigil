@@ -1265,11 +1265,23 @@ mod tests {
         ] {
             conn.execute(sql, []).unwrap();
         }
-        assert!(col0(&conn, series_sql(), &[&"m", &10.0]).is_empty());
-        assert!(col0(&conn, series_ranged_sql(), &[&"m", &0.0, &299.0, &300.0]).is_empty());
-        assert!(col1(&conn, &series_window_sql(1), &[&"m", &0.0, &29.0, &30.0]).is_empty());
-        assert!(col1(&conn, &daily_series_sql(1), &[&"m", &0.0]).is_empty());
-        assert!(col0(&conn, region_daily_sql(), &[&"m", &0.0]).is_empty());
+        assert_eq!(col0(&conn, series_sql(), &[&"m", &10.0]), [] as [i64; 0]);
+        assert_eq!(
+            col0(&conn, series_ranged_sql(), &[&"m", &0.0, &299.0, &300.0]),
+            [] as [i64; 0]
+        );
+        assert_eq!(
+            col1(&conn, &series_window_sql(1), &[&"m", &0.0, &29.0, &30.0]),
+            [] as [i64; 0]
+        );
+        assert_eq!(
+            col1(&conn, &daily_series_sql(1), &[&"m", &0.0]),
+            [] as [i64; 0]
+        );
+        assert_eq!(
+            col0(&conn, region_daily_sql(), &[&"m", &0.0]),
+            [] as [i64; 0]
+        );
     }
 
     #[test]

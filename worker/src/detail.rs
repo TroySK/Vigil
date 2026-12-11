@@ -180,12 +180,11 @@ pub async fn render(
         }
     }
     let live;
-    let origin = match favicons.get(id) {
-        Some(origin) => Some(origin.as_str()),
-        None => {
-            live = crate::page::favicon_origin(monitor);
-            live.as_deref()
-        }
+    let origin = if let Some(origin) = favicons.get(id) {
+        Some(origin.as_str())
+    } else {
+        live = crate::page::favicon_origin(monitor);
+        live.as_deref()
     };
     // The id escapes once here, not once per range option below.
     let id = esc(&monitor.id);

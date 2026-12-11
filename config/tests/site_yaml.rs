@@ -72,7 +72,7 @@ fn example_yaml_matches_documented_site() {
     );
     assert!(site.monitors[1].quiet_chart);
     assert_eq!(site.notify.grace_min, 2);
-    assert!(site.notify.hooks.is_empty());
+    assert_eq!(site.notify.hooks, [] as [vigil_core::config::Hook; 0]);
     assert_eq!(site.upkeep.len(), 1);
     assert!(site.check().is_ok());
 }
@@ -132,7 +132,7 @@ monitors:
     assert_eq!(site.title, "Status");
     assert_eq!(site.monitors[0].timeout_ms, 10_000);
     assert_eq!(site.monitors[0].expect, Vec::<u16>::new());
-    assert!(site.notify.hooks.is_empty());
+    assert_eq!(site.notify.hooks, [] as [vigil_core::config::Hook; 0]);
     // Split cadence and refresh controls are optional; old configs inherit
     // the documented defaults instead of failing to parse.
     assert_eq!(site.check_every_min, 0);

@@ -117,6 +117,7 @@ fn hero_html(site: &Site, up: u32, down: u32, at: i64) -> String {
 }
 
 /// Render upkeep banners plus monitor sections (optionally one group only).
+#[allow(clippy::too_many_lines)] // single-pass assembly of every page section; helpers would thread 6 params
 pub async fn sections(
     db: &Db,
     site: &Site,
@@ -1059,6 +1060,6 @@ mod tests {
         assert!(img.contains("src=\"https://example.com/favicon.ico\""));
         assert!(img.contains("data-origin=\"https://example.com\""));
         assert!(img.contains("onerror='nextFavicon(this)'"));
-        assert!(favicon_img(None, 16).is_empty());
+        assert_eq!(favicon_img(None, 16), "");
     }
 }

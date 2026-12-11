@@ -78,7 +78,7 @@ fn percentiles_and_spark() {
     let svg = sparkline(&[10, 20, 15], 90, 28);
     assert!(svg.contains("<path"));
     assert_eq!(svg.matches("r=\"2\"").count(), 3);
-    assert!(sparkline(&[], 90, 28).is_empty());
+    assert_eq!(sparkline(&[], 90, 28), "");
 }
 
 #[test]
@@ -93,7 +93,7 @@ fn spark_points_carry_time_tooltips() {
     assert!(svg.contains("@ 00:16 UTC"));
     assert_eq!(svg.matches("class=\"dot\"").count(), 2);
     assert_eq!(svg.matches("class=\"hit\"").count(), 2);
-    assert!(sparkline_points(&[], 90, 28).is_empty());
+    assert_eq!(sparkline_points(&[], 90, 28), "");
 }
 
 #[test]
@@ -155,7 +155,7 @@ fn latency_chart_has_labeled_axes() {
     assert!(hourly.contains("data-tk=\"hour\""));
     assert!(!hourly.contains("data-tk=\"day\""));
     assert!(hourly.contains(">00:16<"));
-    assert!(latency_chart(&[], 600, 150, false).is_empty());
+    assert_eq!(latency_chart(&[], 600, 150, false), "");
 }
 
 #[test]
@@ -178,7 +178,12 @@ fn latency_line_gradient_is_smooth_value_ramp() {
 
     // A high sample creates the green -> amber -> red ramp. On a 1,000ms,
     // 150px plot the 200ms stop sits at 0.8.
-    let mixed = latency_chart(&[(1_000, 100, "BOM"), (2_000, 1_000, "BOM")], 600, 150, false);
+    let mixed = latency_chart(
+        &[(1_000, 100, "BOM"), (2_000, 1_000, "BOM")],
+        600,
+        150,
+        false,
+    );
     assert!(mixed.contains("stop-color=\"var(--color-bad)\""));
     assert!(mixed.contains("stop-color=\"#e3b341\""));
     assert!(mixed.contains("stop-color=\"var(--color-ok)\""));

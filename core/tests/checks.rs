@@ -240,7 +240,7 @@ fn config_check_reports_typed_errors() {
 
 #[test]
 fn cadence_prefers_monitor_override_then_global() {
-    use vigil_core::config::{Site, MIN_CADENCE_MIN, DEFAULT_SAMPLE_MIN};
+    use vigil_core::config::{Site, DEFAULT_SAMPLE_MIN, MIN_CADENCE_MIN};
     let site = Site {
         check_every_min: 30,
         sample_every_min: 120,
@@ -328,7 +328,9 @@ fn sub_floor_uptime_cadence_is_rejected() {
         };
         let errors = site.check().unwrap_err();
         assert!(
-            errors.iter().any(|e| e.to_string().contains("bad every_min")),
+            errors
+                .iter()
+                .any(|e| e.to_string().contains("bad every_min")),
             "uptime_every_min={every} must be rejected"
         );
     }
@@ -347,25 +349,21 @@ fn sub_floor_uptime_cadence_is_rejected() {
         sample_every_min: 1,
         ..Site::default()
     };
-    assert!(
-        bad_sample
-            .check()
-            .unwrap_err()
-            .iter()
-            .any(|e| e.to_string().contains("bad sample_every_min"))
-    );
+    assert!(bad_sample
+        .check()
+        .unwrap_err()
+        .iter()
+        .any(|e| e.to_string().contains("bad sample_every_min")));
     let ok_sample = Site {
         sample_every_min: 60,
         ..Site::default()
     };
     // No monitors -> "no monitors" error, but never a sample error.
-    assert!(
-        ok_sample
-            .check()
-            .unwrap_err()
-            .into_iter()
-            .all(|e| !e.to_string().contains("sample"))
-    );
+    assert!(ok_sample
+        .check()
+        .unwrap_err()
+        .into_iter()
+        .all(|e| !e.to_string().contains("sample")));
 }
 
 #[test]
@@ -502,9 +500,18 @@ fn links_reject_dangerous_schemes() {
         "//evil.example",
     ] {
         let errors = bad(value);
-        assert!(errors.iter().any(|e| e.contains("bad href")), "{value:?}: {errors:?}");
-        assert!(errors.iter().any(|e| e.contains("bad link")), "{value:?}: {errors:?}");
-        assert!(errors.iter().any(|e| e.contains("bad hook")), "{value:?}: {errors:?}");
+        assert!(
+            errors.iter().any(|e| e.contains("bad href")),
+            "{value:?}: {errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("bad link")),
+            "{value:?}: {errors:?}"
+        );
+        assert!(
+            errors.iter().any(|e| e.contains("bad hook")),
+            "{value:?}: {errors:?}"
+        );
     }
 
     // Normal web URLs and same-origin paths remain valid.
@@ -512,14 +519,20 @@ fn links_reject_dangerous_schemes() {
         assert!(site(Some(value), value, value).check().is_ok(), "{value:?}");
     }
     // Footer links may use mailto; monitor links and hooks may not.
-    assert!(site(None, "mailto:ops@example.com", "https://hooks.example/x")
-        .check()
-        .is_ok());
-    let errors = site(Some("mailto:ops@example.com"), "https://example.com", "https://hooks.example/x")
-        .check()
-        .unwrap_err()
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
+    assert!(
+        site(None, "mailto:ops@example.com", "https://hooks.example/x")
+            .check()
+            .is_ok()
+    );
+    let errors = site(
+        Some("mailto:ops@example.com"),
+        "https://example.com",
+        "https://hooks.example/x",
+    )
+    .check()
+    .unwrap_err()
+    .iter()
+    .map(ToString::to_string)
+    .collect::<Vec<_>>();
     assert!(errors.iter().any(|e| e.contains("bad href")), "{errors:?}");
 }

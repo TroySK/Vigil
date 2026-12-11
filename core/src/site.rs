@@ -1,6 +1,6 @@
 //! Config validation: fail fast on typos before the cron tick stores junk.
 
-use crate::config::{Gate, Monitor, Probe, Site, MIN_CADENCE_MIN, DEFAULT_SAMPLE_MIN};
+use crate::config::{Gate, Monitor, Probe, Site, DEFAULT_SAMPLE_MIN, MIN_CADENCE_MIN};
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -81,10 +81,15 @@ fn check_monitor(m: &Monitor, seen: &mut BTreeSet<String>, problems: &mut Vec<Co
     if m.timeout_ms == 0 || m.timeout_ms > MAX_TIMEOUT_MS {
         problems.push(ConfigError(format!("bad timeout {}", m.id)));
     }
-    if m.uptime_every_min().is_some_and(|every| every < MIN_CADENCE_MIN) {
+    if m.uptime_every_min()
+        .is_some_and(|every| every < MIN_CADENCE_MIN)
+    {
         problems.push(ConfigError(format!("bad every_min {}", m.id)));
     }
-    if m.href.as_deref().is_some_and(|href| !valid_link(href, false)) {
+    if m.href
+        .as_deref()
+        .is_some_and(|href| !valid_link(href, false))
+    {
         problems.push(ConfigError(format!("bad href {}", m.id)));
     }
     match &m.check {
@@ -119,8 +124,7 @@ fn valid_link(value: &str, allow_mailto: bool) -> bool {
         return !value.starts_with("//");
     }
     url::Url::parse(value).is_ok_and(|parsed| {
-        matches!(parsed.scheme(), "http" | "https")
-            || (allow_mailto && parsed.scheme() == "mailto")
+        matches!(parsed.scheme(), "http" | "https") || (allow_mailto && parsed.scheme() == "mailto")
     })
 }
 
